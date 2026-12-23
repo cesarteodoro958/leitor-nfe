@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leitor de chave de nota fiscal</title>
+<style>
+:root{--bg:#eef3f1;--card:#fff;--ink:#122b24;--mute:#566b64;--line:#c5d5cf;--ac:#0b6e4f;--warn:#8a5300;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1c18;--card:#172823;--ink:#e6f2ee;--mute:#9fb8b0;--line:#2f4a42;--ac:#4cc79c;--warn:#ffc266;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;padding:24px 16px}
+main{max-width:620px;margin:auto}
+h1{font-size:1.6rem;margin:0 0 4px}
+p{color:var(--mute);margin:0 0 16px}
+label{display:block;border:2px dashed var(--line);background:var(--card);border-radius:12px;padding:36px 16px;text-align:center;cursor:pointer}
+label.over,label:focus-within{border-color:var(--ac)}
+input{position:absolute;opacity:0;width:1px;height:1px}
+#status{margin:16px 0}
+.res{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px}
+.key{font:600 1.15rem/1.8 ui-monospace,Consolas,monospace;word-spacing:4px;overflow-wrap:anywhere}
+.res small{display:block;color:var(--mute);margin:8px 0}
+.res small.w{color:var(--warn)}
+button{background:var(--ac);color:var(--card);border:0;border-radius:8px;padding:12px;width:100%;font:600 1rem system-ui;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Leitor de chave de NF-e</h1>
+<p>Envie o XML, o PDF ou uma foto da nota. O arquivo é lido no seu aparelho.</p>
+<label id="drop">Toque para escolher ou arraste a nota aqui
+<input type="file" id="file" accept=".xml,.pdf,image/*"></label>
+<div id="status" role="status"></div>
+<div id="out"></div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const UF=[11,12,13,14,15,16,17,21,22,23,24,25,26,27,28,29,31,32,33,35,41,42,43,50,51,52,53];
+const MOD={55:'NF-e',65:'NFC-e',57:'CT-e',67:'CT-e OS',58:'MDF-e',59:'CF-e SAT',63:'BP-e',66:'NF3-e',62:'NFCom'};
+
+// Dígito verificador (módulo 11), já compatível com CNPJ alfanumérico
+function valida(k){
+  if(!/^\d{6}[0-9A-Z]{12}\d{26}$/.test(k))return false;
+  let s=0,p=2;
+  for(let i=42;i>=0;i--){s+=(k.charCodeAt(i)-48)*p;p=p==9?2:p+1}
+  const r=s%11, dv=r<2?0:11-r, m=+k.slice(4,6);
+  return dv===+k[43] && UF.includes(+k.slice(0,2)) && m>=1 && m<=12 && !!MOD[+k.slice(20,22)];
+}
+function busca(t){
+  const re=/(?<![0-9A-Z])(?=((?:[0-9A-Z]{4}[ .\-]{0,3}){10}[0-9A-Z]{4}(?![0-9A-Z])))/g;
+  return [...t.toUpperCase().matchAll(re)].map(m=>m[1].replace(/[^0-9A-Z]/g,'')).filter(valida);
+}
+const achados=new Map();
+let hits=0;
+function add(keys,fonte){for(const k of keys){if(k.slice(20,22)!=='55')continue;hits++;if(!achados.has(k))achados.set(k,new Set());achados.get(k).add(fonte)}}
+
+// Código de barras (DANFE) e QR Code (NFC-e)
+function decodifica(c){
+  const {width:w,height:h}=c; if(!w||!h)return;
+  const d=c.getContext('2d').getImageData(0,0,w,h).data, g=new Uint8ClampedArray(w*h);
+  for(let i=0;i<g.length;i++)g[i]=(d[i*4]*3+d[i*4+1]*6+d[i*4+2])/10;
+  const r=new ZXing.MultiFormatReader(), hints=new Map([[ZXing.DecodeHintType.TRY_HARDER,true],
+    [ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.CODE_128,ZXing.BarcodeFormat.QR_CODE]]]);
+  const bin=new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(g,w,h)));
+  const areas=[[0,0,1,1]];
+  for(let y=0;y<=.875;y+=.125)areas.push([0,y,1,.125],[.4,y,.6,.125]);
+  for(let y=0;y<=.5;y+=.25)areas.push([0,y,1,.5]);
+  for(const [x,y,a,b] of areas){
+    try{
+      const t=r.decode(bin.crop(x*w|0,y*h|0,a*w|0,b*h|0),hints).getText();
+      add(busca(decodeURIComponent(t).replace(/\|/g,' ').replace(/=/g,' ').replace(/^(NFE|CFE)/i,'')),'código de barras/QR');
+    }catch(e){}
+  }
+}
+function canvas(src,w,h,giro=0){
+  const c=document.createElement('canvas'),x=c.getContext('2d',{willReadFrequently:true});
+  c.width=giro?h:w;c.height=giro?w:h;
+  x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+  if(giro){x.translate(h,0);x.rotate(Math.PI/2)}
+  x.drawImage(src,0,0,w,h);return c;
+}
+// Contraste em preto e branco ajuda em digitalização fraca
+function realca(c){
+  const n=canvas(c,c.width,c.height),x=n.getContext('2d'),im=x.getImageData(0,0,n.width,n.height),d=im.data;
+  let s=0;for(let i=0;i<d.length;i+=4)s+=d[i+1];
+  const corte=s/(d.length/4)*.82;
+  for(let i=0;i<d.length;i+=4)d[i]=d[i+1]=d[i+2]=d[i+1]>corte?255:0;
+  x.putImageData(im,0,0);return n;
+}
+function gira(c,voltas){
+  for(let i=0;i<voltas;i++)c=canvas(c,c.width,c.height,1);
+  return c;
+}
+// Rápido: código de barras/QR, em pé e deitado
+function barras(c){
+  const antes=hits;
+  for(const v of [0,1]){
+    const g=gira(c,v);decodifica(g);
+    if(hits===antes)decodifica(realca(g));
+    if(hits>antes)return;
+  }
+}
+// Lento: só roda sem código legível, e para na primeira chave
+let worker,etapa='';
+async function porOCR(total,pagina){
+  worker=worker||await Tesseract.createWorker('por',1,{logger:m=>{
+    if(m.status==='recognizing text')$('status').textContent=`${etapa}: ${Math.round(m.progress*100)}%`}});
+  // [giros, fração do topo, filtro]: primeiro o topo, onde o DANFE traz a chave
+  const igual=x=>x;
+  for(const [v,topo,filtro] of [[0,.3,igual],[0,.3,realca],[0,1,igual],[1,.3,igual],[3,.3,igual],[2,.3,igual],[1,1,igual],[3,1,igual],[2,1,igual]]){
+    for(let n=1;n<=total;n++){
+      etapa=`OCR da página ${n} de ${total}`+(v?' (girada)':'');
+      $('status').textContent=etapa+'…';
+      const c=gira(await pagina(n),v), r=document.createElement('canvas');
+      r.width=c.width;r.height=c.height*topo|0;
+      r.getContext('2d',{willReadFrequently:true}).drawImage(c,0,0);
+      const {data}=await worker.recognize(filtro(r));
+      add(busca(data.text),'leitura óptica (OCR)');
+      if(achados.size)return;
+    }
+  }
+}
+async function lePDF(f){
+  pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise;
+  const pagina=async n=>{
+    const pg=await pdf.getPage(n), v=pg.getViewport({scale:300/72}), c=document.createElement('canvas');
+    c.width=v.width;c.height=v.height;
+    await pg.render({canvasContext:c.getContext('2d'),viewport:v}).promise;
+    return c;
+  };
+  for(let n=1;n<=pdf.numPages;n++){
+    $('status').textContent=`Procurando código de barras, página ${n} de ${pdf.numPages}…`;
+    const antes=hits, tx=await (await pdf.getPage(n)).getTextContent();
+    add(busca(tx.items.map(i=>i.str).join(' ')),'texto do PDF');
+    const c=await pagina(n);
+    if(hits>antes)decodifica(c);else barras(c);
+  }
+  if(!achados.size)await porOCR(pdf.numPages,pagina);
+}
+async function leImagem(f){
+  const img=await createImageBitmap(f);
+  const e=Math.min(3,2400/Math.max(img.width,img.height));
+  const c=canvas(img,img.width*e|0,img.height*e|0);
+  barras(c);
+  if(!achados.size)await porOCR(1,async()=>c);
+}
+async function leXML(f){
+  const t=await f.text();
+  let m=t.match(/Id="(?:NFe|CTe|MDFe|CFe|BPe|NF3e|NFCom)([0-9A-Z]{44})"/);
+  m=m||t.match(/<ch(?:NFe|CTe|MDFe)>([0-9A-Z]{44})</);
+  if(m&&valida(m[1]))add([m[1]],'XML');
+}
+async function ler(f){
+  if(!f)return;
+  achados.clear();$('out').textContent='';$('status').textContent='Lendo a nota…';$('file').disabled=true;
+  try{
+    if(/\.xml$/i.test(f.name))await leXML(f);
+    else if(/\.pdf$/i.test(f.name))await lePDF(f);
+    else await leImagem(f);
+    mostra();
+  }catch(e){
+    if(achados.size)mostra();
+    else $('status').textContent='Não consegui abrir o arquivo. Verifique a internet e se é um XML, PDF, JPG ou PNG.';
+  }
+  $('file').disabled=false;$('file').value='';
+}
+function mostra(){
+  $('status').textContent=!achados.size?'Nenhuma chave de NF-e encontrada. Envie o XML ou o PDF original, ou uma foto mais nítida e reta do código de barras.'
+    :achados.size>1?'Há mais de uma chave de NF-e no arquivo (um CT-e, por exemplo, cita as notas transportadas). Confira qual você quer.':'Chave da NF-e encontrada.';
+  for(const [k,fontes] of achados){
+    const soOCR=[...fontes].every(x=>x.includes('OCR'));
+    const d=document.createElement('div');d.className='res';
+    d.innerHTML=`<div class="key">${k.match(/.{4}/g).join(' ')}</div>
+<small>${MOD[+k.slice(20,22)]}, número ${+k.slice(25,34)}, série ${+k.slice(22,25)}. Lida por: ${[...fontes].join(' e ')}. Dígito verificador correto.</small>
+${soOCR?'<small class="w">Lida só por OCR: confira os 44 caracteres com a nota antes de usar.</small>':''}
+<button type="button">Copiar chave</button>`;
+    const b=d.querySelector('button');
+    b.onclick=async()=>{
+      try{await navigator.clipboard.writeText(k)}
+      catch(e){const t=document.createElement('textarea');t.value=k;document.body.append(t);t.select();document.execCommand('copy');t.remove()}
+      b.textContent='Chave copiada';setTimeout(()=>b.textContent='Copiar chave',2000);
+    };
+    $('out').append(d);
+  }
+}
+$('file').onchange=e=>ler(e.target.files[0]);
+const dr=$('drop');
+dr.ondragover=e=>{e.preventDefault();dr.classList.add('over')};
+dr.ondragleave=()=>dr.classList.remove('over');
+dr.ondrop=e=>{e.preventDefault();dr.classList.remove('over');if(!$('file').disabled)ler(e.dataTransfer.files[0])};
+</script>
+</body>
+</html>
